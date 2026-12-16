@@ -146,6 +146,7 @@ curl.exe -s --max-time 10 -H "Authorization: Bearer <auth_token>" http://127.0.0
 | --- | --- |
 | `POST /order` | JSON 必填 `account_id`、`client_order_id`、`trade_date`、`symbol`、`side`、`price`、`volume`。仅股票账户限价单，方向 BUY 或 SELL，证券代码含交易所后缀，价格最多三位小数，数量为正整数。 |
 | `POST /cancel` | JSON 只接受 `account_id` 与 `client_order_id`。仅撤本账本已关联的当日委托，不接受任意柜台委托号。 |
+| `GET /order-book` | 查询当前配置账户的账本，每条记录包含 `intent` 和最近一次 `report`。提交订单可附带 `reference` 保存策略归属，格式与客户端订单 ID 一致。重启时另查未终结委托的最新状态，勿据缓存补单。 |
 | `GET /order-status?client_order_id=...` | 读取本账户账本并核对未终结订单。返回 `remark`、`system_id`、`state`、`filled`、`cancel_state`。 |
 
 客户端为每个交易意图生成唯一 ID（1 至 64 位英文字母、数字、下划线、点或短横线），同一账户跨日也不要复用。首次提交的 `trade_date` 必须为北京时间当天的 YYYYMMDD 字符串。未处理夜市委托和跨日撤单。重复相同订单只读账本，参数冲突返回 409。修改订单前先确认原单状态。

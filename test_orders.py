@@ -214,3 +214,20 @@ class Orders(unittest.TestCase):
         with patch.object(server, 'get_trade_detail_data', return_value=None):
             self.assertEqual(self.place()[1]['reason'], 'query_unavailable')
         self.calls.passorder.assert_not_called()
+
+
+class RecoveryIndex(unittest.TestCase):
+    def test_scope_and_intent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            channel = Mock()
+            channel.request.return_value = (200, {"state": "submitted"})
+            ledger = OrderLedger(folder + '/db', channel)
+            cfg = dict(account_id='123456', account_type='STOCK', trading_enabled=True)
+            intent = dict(account_id='123456', client_order_id='a1', trade_date=today(),
+                          side='BUY', symbol='600000.SH', volume=100, price=10)
+            self.assertEqual(ledger.submit(cfg, dict(intent, reference=''))[0], 400)
+            intent['reference'] = 'PortfolioStrategy_unit_live'
+            self.assertEqual(ledger.submit(cfg, intent)[0], 202)
+            self.assertEqual(ledger.submit(cfg, dict(intent, reference='second'))[0], 409)
+            self.assertEqual(ledger.book(cfg)[1]['orders'][0]['intent'], intent)
+            self.assertFalse(ledger.book(dict(cfg, account_id='654321'))[1]['orders'])

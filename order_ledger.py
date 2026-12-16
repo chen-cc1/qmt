@@ -147,6 +147,17 @@ class OrderLedger:
                     self._save(db, order, report)
             return (409 if report['cancel_state'] == 'rejected' else 202), report
 
+    def book(self, config):
+        """Account-scoped durable intent and last observation, no broker calls."""
+        account = config.get('account_id')
+        if not account:
+            return 403, {'error': 'missing_account'}
+        with self._db() as db:
+            rows = db.execute("SELECT intent, report FROM orders WHERE account=?", (account,))
+            orders = [dict(intent=json.loads(intent), report=json.loads(report))
+                      for intent, report in rows]
+        return 200, dict(account_id=account, orders=orders)
+
     def recover(self, config):
         with self._db() as db:
             ids = [cid for cid, raw in db.execute('SELECT cid, report FROM orders WHERE account=?',

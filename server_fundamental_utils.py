@@ -7,6 +7,7 @@ from server_market_utils import (
 BATCH_SIZE = 300
 
 INSTRUMENT_BULK_FIELDS = (
+    'PriceTick',
     'UpStopPrice',
     'DownStopPrice',
     'InstrumentStatus',

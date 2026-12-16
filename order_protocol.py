@@ -19,7 +19,11 @@ def valid_id(value):
 
 
 def valid_order(order):
-    if not isinstance(order, dict) or set(order) != {
+    if not isinstance(order, dict):
+        return False
+    if 'reference' in order and not valid_id(order['reference']):
+        return False
+    if set(order) - {'reference'} != {
             'account_id', 'trade_date', 'client_order_id', 'symbol', 'side', 'price', 'volume'}:
         return False
     price, volume = order['price'], order['volume']

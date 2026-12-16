@@ -195,10 +195,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('Connection', 'close')
+        keep = (self.command == 'GET' and status == 200
+                and self.headers.get('Connection', '').lower() == 'keep-alive'
+                and not self.headers.get('Transfer-Encoding')
+                and self.headers.get('Content-Length', '0') == '0')
+        self.close_connection = not keep
+        self.send_header('Connection', 'keep-alive' if keep else 'close')
         self.end_headers()
         self.wfile.write(body)
-        self.close_connection = True
+        if keep:
+            self.connection.settimeout(30)
 
     def do_OPTIONS(self):
         if not is_host_allowed(self._request_metadata(), self.allowed_hosts):
@@ -218,6 +224,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path in ('/order', '/cancel'):
             self._send_payload(405, {'error': 'post_required'})
+            return
+        if parsed.path == '/order-book':
+            try:
+                self._send_payload(*self.ledger.book(config))
+            except sqlite3.Error:
+                self._send_payload(503, {'error': 'ledger_unavailable'})
             return
         if parsed.path == '/order-status':
             ids = parse_qs(parsed.query).get('client_order_id', [])

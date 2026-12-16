@@ -749,7 +749,7 @@ def _extract_deal_side(record):
             return 'BUY'
         if '卖' in text or 'SELL' in text.upper():
             return 'SELL'
-    direction = _get_attr(record, ['direction', 'm_nDirection'])
+    direction = _get_attr(record, ['direction', 'm_nOffsetFlag', 'm_nDirection'])
     text = str(direction)
     if text in ('0', '48'):
         return 'BUY'
@@ -784,7 +784,7 @@ def _build_deal_record(deal):
 
 
 def _extract_order_symbol(record):
-    return _normalize_quote_symbol(_get_attr(record, ['symbol', 'code', 'stock_code', 'm_strInstrumentID', 'm_strStockCode']))
+    return _extract_deal_symbol(record) or _normalize_quote_symbol(_get_attr(record, ['stock_code', 'm_strStockCode']))
 
 
 def _extract_order_side(record):
@@ -795,7 +795,7 @@ def _extract_order_side(record):
             return 'BUY'
         if '卖' in text or 'SELL' in text.upper():
             return 'SELL'
-    direction = _get_attr(record, ['direction', 'm_nDirection'])
+    direction = _get_attr(record, ['direction', 'm_nOffsetFlag', 'm_nDirection'])
     text = str(direction)
     if text in ('0', '48'):
         return 'BUY'
@@ -820,7 +820,7 @@ def _build_order_record(order):
         payload['symbol'] = _extract_order_symbol(order if not isinstance(order, dict) else payload)
         payload['side'] = _extract_order_side(order if not isinstance(order, dict) else payload)
         payload['time'] = _extract_order_time(order if not isinstance(order, dict) else payload)
-        payload['price'] = _normalize_number(_get_attr(order if not isinstance(order, dict) else payload, ['price', 'm_dPrice']))
+        payload['price'] = _normalize_number(_get_attr(order if not isinstance(order, dict) else payload, ['price', 'm_dLimitPrice']))
         payload['traded_price'] = _normalize_number(_get_attr(order if not isinstance(order, dict) else payload, ['traded_price', 'm_dTradedPrice']))
         payload['volume'] = _normalize_int(_get_attr(order if not isinstance(order, dict) else payload, ['volume', 'm_nVolumeTotalOriginal']))
         payload['traded_volume'] = _normalize_int(_get_attr(order if not isinstance(order, dict) else payload, ['traded_volume', 'm_nVolumeTraded']))
@@ -859,7 +859,8 @@ def _store_deal_snapshot(payload, source, replace):
         if not isinstance(record, dict):
             continue
         trade_id = record.get('trade_id') or record.get('order_sys_id') or ('row_%s' % len(records))
-        index[str(trade_id)] = record
+        key = (str(record.get('symbol')), str(record.get('order_sys_id')), str(trade_id))
+        index[key] = record
         records.append(record)
     RUNTIME.deal_index = index
     RUNTIME.state['deal_info'] = records[-1] if records else RUNTIME.state['deal_info']
@@ -949,6 +950,8 @@ def _ensure_quote_subscriptions(context):
                 RUNTIME.state['quote_dividend_type'],
                 _create_quote_callback(stock_code),
             )
+            if not sub_id or sub_id == -1:
+                raise ValueError('quote subscription rejected')
             RUNTIME.quote_subscriptions[stock_code] = sub_id
             _log('quote subscribed stock=%s period=%s' % (stock_code, RUNTIME.state['quote_period']))
         except Exception:
@@ -1050,7 +1053,9 @@ def _try_refresh_positions(context, force=False):
         deals = function(account_id, account_type, 'DEAL')
         deal_records = _store_deal_snapshot(deals or [], 'get_trade_detail_data', True)
         positions = function(account_id, account_type, 'position')
-        records = _store_positions(positions or [], 'api_snapshot', True)
+        if positions is None or orders is None or deals is None or not account_records:
+            raise ValueError('incomplete trade snapshot')
+        records = _store_positions(positions, 'api_snapshot', True)
         RUNTIME.state['last_refresh_at'] = now
         RUNTIME.state['last_refresh_error'] = None
         RUNTIME.state['last_refresh_source'] = 'get_trade_detail_data'
@@ -1407,7 +1412,7 @@ def _build_http_response(request):
                     '/health', '/positions', '/accounts', '/quotes', '/quote',
                     '/orders', '/deals', '/subscribe', '/unsubscribe', '/candles', '/candles-bulk', '/signals', '/instrument',
                     '/divid-factors', '/instrument-bulk', '/turnover-rate', '/total-share', '/trading-dates', '/sector',
-                    '/options', '/option-trade-options', '/longhubang', '/order-status', '/ws', '/debug/trade',
+                    '/options', '/option-trade-options', '/longhubang', '/order-status', '/order-book', '/ws', '/debug/trade',
                 ],
             })
         if path == '/health':
@@ -1474,6 +1479,7 @@ def _build_http_response(request):
                 'status': 'ok',
                 'symbol': symbol,
                 'manual_quote_symbols': RUNTIME.state.get('manual_quote_symbols', []),
+                'subscribed': symbol in RUNTIME.quote_subscriptions,
                 'quote': _build_quote_payload(symbol).get('quote'),
             })
         if path == '/unsubscribe':
