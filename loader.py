@@ -25,6 +25,8 @@ def _resolve_watch_dir():
     return r'C:\server'
 
 
+# Remain read-only unless a single stock account is explicitly bound here.
+TRADING_ACCOUNT = ''
 WATCH_DIR = _resolve_watch_dir()
 SERVER_FILE = os.path.join(WATCH_DIR, 'server.py')
 SERVER_MODULE_NAME = 'qmt_live_server'

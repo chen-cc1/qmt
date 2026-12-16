@@ -1,8 +1,11 @@
 import json
+import math
 import sys
+import time
 import traceback
 from urllib.parse import parse_qs, urlparse
 
+from order_protocol import evidence, remark, today, valid_order
 from server_fundamental_utils import (
     build_divid_factors_payload as fundamental_build_divid_factors_payload,
     build_instrument_bulk_payload as fundamental_build_instrument_bulk_payload,
@@ -32,7 +35,7 @@ from server_runtime_utils import (
 from shared_memory_protocol import DEFAULT_NAME, SharedMemoryChannel
 
 
-RUNTIME_MODULE_NAME = 'qmt_live_runtime'
+RUNTIME_MODULE_NAME = __name__ + '_runtime'
 HTTP_SERVER_VERSION = 9
 SHARED_MEMORY_NAME = DEFAULT_NAME
 HTTP_HOST = '127.0.0.1'
@@ -206,48 +209,6 @@ def _normalize_quote_symbols(values):
         if normalized not in result:
             result.append(normalized)
     return result
-
-
-def _normalize_trade_side(value):
-    text = str(value or '').strip().upper()
-    if text in ('BUY', 'B', '23'):
-        return 'BUY'
-    if text in ('SELL', 'S', '24'):
-        return 'SELL'
-    return None
-
-
-def _normalize_price(value):
-    price = _normalize_number(value)
-    if price is None or price <= 0:
-        return None
-    return round(float(price), 3)
-
-
-def _normalize_price_type(value):
-    text = str(value or '').strip().upper()
-    if not text:
-        return 11
-    mapping = {
-        'LIMIT': 11,
-        'FIX': 11,
-        'MARKET': 18,
-        'MARKET_BEST': 18,
-        'BEST': 18,
-    }
-    if text in mapping:
-        return mapping[text]
-    number = _normalize_int(value)
-    if number is not None and number > 0:
-        return int(number)
-    return 11
-
-
-def _normalize_volume(value):
-    volume = _normalize_int(value)
-    if volume is None or volume <= 0:
-        return None
-    return int(volume)
 
 
 def _normalize_auth_token(value):
@@ -621,6 +582,7 @@ def _apply_runtime_config(payload, context):
     """Apply configuration supplied by the external gateway through shared memory."""
     if not isinstance(payload, dict):
         raise ValueError('config payload must be an object')
+    RUNTIME.state['trading_enabled'] = payload.get('trading_enabled') is True
     configured_account_id = payload.get('account_id')
     configured_account_type = _normalize_account_type(payload.get('account_type'))
     configured_auth_token = _normalize_auth_token(payload.get('auth_token'))
@@ -1111,6 +1073,13 @@ def _get_code_mtime():
     return None
 
 
+def _trading_allowed(account):
+    state = RUNTIME.state
+    return bool(account and state.get('trading_enabled') is True
+                and account == state.get('configured_account_id') == globals().get('TRADING_ACCOUNT')
+                and state.get('account_type') == 'STOCK')
+
+
 def _build_health_payload():
     return {
         'status': 'ok',
@@ -1128,6 +1097,7 @@ def _build_health_payload():
         'timer_start_time': RUNTIME.state['timer_start_time'],
         'timer_market': RUNTIME.state['timer_market'],
         'auth_enabled': RUNTIME.state['auth_enabled'],
+        'read_only': not _trading_allowed(RUNTIME.state.get('account_id')),
         'max_order_notional': MAX_ORDER_NOTIONAL,
         'max_order_volume': MAX_ORDER_VOLUME,
         'max_orders_per_minute': MAX_ORDERS_PER_MINUTE,
@@ -1287,17 +1257,6 @@ def _build_accounts_payload():
     }
 
 
-def _call_passorder_with_fallbacks(passorder_func, args_variants):
-    last_exc = None
-    for args in args_variants:
-        try:
-            return passorder_func(*args), None, len(args)
-        except TypeError as exc:
-            last_exc = exc
-            continue
-    return None, last_exc, None
-
-
 def _reject_order(reason, detail):
     RUNTIME.state['last_order_reject_at'] = _now()
     RUNTIME.state['last_order_reject_reason'] = reason
@@ -1333,89 +1292,65 @@ def _check_order_guardrails(price, volume):
     return None
 
 
-def _get_passorder_callable(context):
-    func = globals().get('passorder')
-    if callable(func):
-        return func
-    func = getattr(context, 'passorder', None)
-    if callable(func):
-        return func
-    return None
-
-
-def _submit_stock_order(symbol, side, price, volume, remark, batch_id, source, price_type=None):
-    normalized_symbol = _normalize_quote_symbol(symbol)
-    normalized_side = _normalize_trade_side(side)
-    normalized_price = _normalize_price(price)
-    normalized_volume = _normalize_volume(volume)
-    normalized_price_type = _normalize_price_type(price_type)
+def _trade(request):
+    order = request.get('order')
+    action = request.get('target')
+    expires = request.get('expires')
+    if (not valid_order(order) or action not in ('inspect', 'submit', 'cancel')
+            or type(expires) not in (int, float) or not math.isfinite(expires)):
+        return {'error': 'invalid_request'}
+    account = order['account_id']
+    state = RUNTIME.state
     context = RUNTIME.context_ref
-    if context is None:
-        return {'error': 'context_unavailable'}
-    if normalized_symbol is None:
-        return {'error': 'invalid_symbol'}
-    if normalized_side is None:
-        return {'error': 'invalid_side'}
-    if normalized_price is None:
-        return {'error': 'invalid_price'}
-    if normalized_volume is None:
-        return {'error': 'invalid_volume'}
-    guardrail_error = _check_order_guardrails(normalized_price, normalized_volume)
-    if guardrail_error is not None:
-        return guardrail_error
-    account_id = RUNTIME.state.get('account_id')
-    if account_id in (None, ''):
+    query = _get_trade_detail_data_function()
+    if (account != state.get('account_id') or account != state.get('configured_account_id')
+            or state.get('account_type') != 'STOCK' or context is None or not query):
         return {'error': 'account_unavailable'}
-    passorder_func = _get_passorder_callable(context)
-    if passorder_func is None:
-        return {'error': 'passorder_unavailable'}
+    if action == 'inspect':
+        return evidence(query, order)
+    denied = 'state' if action == 'submit' else 'cancel_state'
 
-    strategy_name = 'algo-monitor'
-    user_order_id = str(batch_id or ('manual-%s' % int(_now() * 1000)))
-    op_type = 23 if normalized_side == 'BUY' else 24
-    account_before = _build_accounts_payload()
-    quote_before = _build_quote_payload(normalized_symbol)
-    debug_before = {
-        'order_info': _make_jsonable(RUNTIME.state.get('order_info')),
-        'deal_info': _make_jsonable(RUNTIME.state.get('deal_info')),
-        'last_error': _make_jsonable(RUNTIME.state.get('last_error')),
-    }
-    args_variants = [
-        (op_type, 1101, str(account_id), normalized_symbol, normalized_price_type, normalized_price, normalized_volume, strategy_name, 1, user_order_id, context),
-        (op_type, 1101, str(account_id), normalized_symbol, normalized_price_type, normalized_price, normalized_volume, strategy_name, 1, context),
-        (op_type, 1101, str(account_id), normalized_symbol, normalized_price_type, normalized_price, normalized_volume, context),
-    ]
-    result, signature_error, arg_count = _call_passorder_with_fallbacks(passorder_func, args_variants)
-    if signature_error is not None:
-        return {
-            'error': 'passorder_signature_error',
-            'detail': str(signature_error),
-            'symbol': normalized_symbol,
-        }
-    submitted_at = _now()
-    RUNTIME.state['recent_order_times'] = _prune_recent_order_times(submitted_at) + [submitted_at]
-    _try_refresh_positions(context, force=True)
-    return {
-        'status': 'submitted',
-        'symbol': normalized_symbol,
-        'side': normalized_side,
-        'price': normalized_price,
-        'price_type': normalized_price_type,
-        'volume': normalized_volume,
-        'remark': str(remark or ''),
-        'batch_id': str(batch_id or ''),
-        'source': str(source or ''),
-        'account_id': str(account_id),
-        'submitted_at': _now(),
-        'passorder_result': _make_jsonable(result),
-        'passorder_args_count': arg_count,
-        'quote_before': quote_before.get('quote'),
-        'account_before': account_before,
-        'debug_before': debug_before,
-        'order_info': _make_jsonable(RUNTIME.state.get('order_info')),
-        'deal_info': _make_jsonable(RUNTIME.state.get('deal_info')),
-        'last_error': _make_jsonable(RUNTIME.state.get('last_error')),
-    }
+    def reject(reason):
+        return {denied: 'rejected', 'error': reason}
+
+    if not _trading_allowed(account):
+        return reject('trading_disabled')
+    if order['trade_date'] != today() or not 0 < expires - time.time() <= 5:
+        return reject('expired')
+    facts = evidence(query, order)
+    if 'error' in facts:
+        if action == 'submit' and facts['error'] != 'query_unavailable':
+            return {'state': 'unknown', 'error': facts['error']}
+        return reject(facts['error'])
+    if action == 'cancel':
+        sysid = request.get('system_id')
+        if (not sysid or sysid != facts.get('system_id') or facts.get('deals_only')
+                or facts['state'] not in ('open', 'partial')):
+            return reject('not_cancellable')
+        check, cancel_func = globals().get('can_cancel_order'), globals().get('cancel')
+        if not callable(cancel_func) or not callable(check) or not check(sysid, account, 'STOCK'):
+            return reject('not_cancellable')
+        if time.time() >= expires or order['trade_date'] != today():
+            return reject('expired')
+        sent = cancel_func(sysid, account, 'STOCK', context)
+        if sent is False:
+            return reject('cancel_not_sent')
+        return {'cancel_state': 'requested' if sent is True else 'unknown'}
+
+    if facts['state'] != 'unconfirmed':
+        return {'state': 'unknown', 'error': 'existing_remark'}
+    submit = globals().get('passorder')
+    if not callable(submit):
+        return reject('passorder_unavailable')
+    guard = _check_order_guardrails(order['price'], order['volume'])
+    if guard:
+        return reject(guard['error'])
+    if time.time() >= expires or order['trade_date'] != today():
+        return reject('expired')
+    state['recent_order_times'].append(_now())
+    submit(23 if order['side'] == 'BUY' else 24, 1101, account, order['symbol'], 11,
+           order['price'], order['volume'], 'algo-monitor', 1, remark(order), context)
+    return {'state': 'submitted'}
 
 
 def _build_instrument_payload(symbol):
@@ -1454,6 +1389,11 @@ def _build_http_response(request):
         if method == 'CONFIG' and raw_target == '/__bridge/config':
             _apply_runtime_config(request.get('config'), RUNTIME.context_ref)
             return _build_json_response(200, {'status': 'ok'})
+        if method == 'TRADE':
+            try:
+                return 200, _trade(request)
+            except Exception:
+                return 200, {'error': 'native_result_unknown'}
         if method != 'GET':
             return _build_json_response(405, {'error': 'method_not_allowed', 'method': method})
         parsed = urlparse(raw_target)
@@ -1467,7 +1407,7 @@ def _build_http_response(request):
                     '/health', '/positions', '/accounts', '/quotes', '/quote',
                     '/orders', '/deals', '/subscribe', '/unsubscribe', '/candles', '/candles-bulk', '/signals', '/instrument',
                     '/divid-factors', '/instrument-bulk', '/turnover-rate', '/total-share', '/trading-dates', '/sector',
-                    '/options', '/option-trade-options', '/longhubang', '/order', '/ws', '/debug/trade',
+                    '/options', '/option-trade-options', '/longhubang', '/order-status', '/ws', '/debug/trade',
                 ],
             })
         if path == '/health':
@@ -1628,19 +1568,8 @@ def _build_http_response(request):
             start_time = str((query.get('start') or [today])[0] or today)
             end_time = str((query.get('end') or [today])[0] or today)
             return _build_json_response(200, _build_longhubang_payload(symbol, start_time, end_time))
-        if path == '/order':
-            symbol = (query.get('symbol') or [None])[0]
-            side = (query.get('side') or [None])[0]
-            price = (query.get('price') or [None])[0]
-            volume = (query.get('volume') or [None])[0]
-            price_type = (query.get('price_type') or [''])[0]
-            remark = (query.get('remark') or [''])[0]
-            batch_id = (query.get('batch_id') or [''])[0]
-            source = (query.get('source') or [''])[0]
-            payload = _submit_stock_order(symbol, side, price, volume, remark, batch_id, source, price_type)
-            if payload.get('error'):
-                return _build_json_response(400, payload)
-            return _build_json_response(200, payload)
+        if path in ('/order', '/cancel'):
+            return 405, {'error': 'post_required'}
         if path == '/accounts':
             return _build_json_response(200, _build_accounts_payload())
         if path == '/debug/trade':

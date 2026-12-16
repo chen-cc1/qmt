@@ -10,12 +10,15 @@ import json
 import os
 import select
 import socket
+import sqlite3
 import struct
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+
+from order_ledger import OrderLedger
 
 from server_http_utils import (
     build_websocket_handshake_response,
@@ -35,7 +38,7 @@ from shared_memory_protocol import (
 
 WEBSOCKET_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 CORS_ALLOW_HEADERS = 'Authorization, X-QMT-Token, Content-Type, Sec-WebSocket-Protocol'
-CORS_ALLOW_METHODS = 'GET, OPTIONS'
+CORS_ALLOW_METHODS = 'GET, POST, OPTIONS'
 LONG_REQUEST_PATHS = {
     '/candles-bulk', '/divid-factors', '/instrument-bulk', '/turnover-rate',
     '/total-share', '/trading-dates', '/sector',
@@ -112,6 +115,13 @@ def normalize_auth_token(value):
     return value or None
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return result
+
+
 class ConfigStore(object):
     def __init__(self, path):
         self.path = os.path.abspath(path)
@@ -127,11 +137,17 @@ class ConfigStore(object):
             if not force and mtime == self._mtime:
                 return False
             with open(self.path, 'r', encoding='utf-8') as handle:
-                payload = json.load(handle)
+                payload = json.load(handle, object_pairs_hook=unique_fields)
             if not isinstance(payload, dict):
                 raise ValueError('QMT config must be a JSON object')
         except Exception:
-            if self._mtime is None:
+            with self._lock:
+                if self._payload:
+                    self._payload = {}
+                    self._mtime = None
+                    self._revision += 1
+                    print('[qmt-gateway] config unavailable; requests disabled', flush=True)
+            if force:
                 print('[qmt-gateway] config unavailable; all requests will be denied', flush=True)
             return False
         with self._lock:
@@ -149,6 +165,7 @@ class ConfigStore(object):
 class GatewayHandler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     server_version = 'QMTSharedMemoryGateway/1.0'
+    ledger = None
     channel = None
     config_store = None
     allowed_hosts = ()
@@ -164,8 +181,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             'headers': {key.lower(): value for key, value in self.headers.items()},
         }
 
-    def _authorized(self):
-        config, _ = self.config_store.snapshot()
+    def _authorized(self, config):
         token = normalize_auth_token(config.get('auth_token'))
         authorized, _ = is_request_authorized(
             self._request_metadata(), token, normalize_auth_token,
@@ -195,10 +211,23 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if not is_host_allowed(metadata, self.allowed_hosts):
             self._send_payload(403, {'error': 'host_not_allowed'})
             return
-        if not self._authorized():
+        config, _ = self.config_store.snapshot()
+        if not self._authorized(config):
             self._send_payload(401, {'error': 'unauthorized'})
             return
-        if (urlparse(self.path).path or '/') == '/ws':
+        parsed = urlparse(self.path)
+        if parsed.path in ('/order', '/cancel'):
+            self._send_payload(405, {'error': 'post_required'})
+            return
+        if parsed.path == '/order-status':
+            ids = parse_qs(parsed.query).get('client_order_id', [])
+            try:
+                result = self.ledger.status(config, ids[0] if len(ids) == 1 else None)
+            except sqlite3.Error:
+                result = 503, {'error': 'ledger_unavailable'}
+            self._send_payload(*result)
+            return
+        if parsed.path == '/ws':
             self._handle_websocket(metadata)
             return
         if self.command != 'GET':
@@ -223,7 +252,38 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._send_payload(500, {'error': 'gateway_internal_error'})
 
     def do_POST(self):
-        self._send_payload(405, {'error': 'method_not_allowed', 'method': self.command})
+        if not is_host_allowed(self._request_metadata(), self.allowed_hosts):
+            return self._send_payload(403, {'error': 'host_not_allowed'})
+        self.config_store.reload()
+        config, _ = self.config_store.snapshot()
+        if not self._authorized(config):
+            return self._send_payload(401, {'error': 'unauthorized'})
+        if self.path not in ('/order', '/cancel'):
+            return self._send_payload(405, {'error': 'method_not_allowed'})
+        if self.client_address[0] != '127.0.0.1':
+            return self._send_payload(403, {'error': 'local_only'})
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            if (not 0 < size <= 4096 or self.headers.get('Transfer-Encoding')
+                    or self.headers.get_content_type() != 'application/json'):
+                raise ValueError()
+            body = json.loads(self.rfile.read(size).decode('utf-8'), object_pairs_hook=unique_fields)
+            if not isinstance(body, dict):
+                raise ValueError()
+        except (ValueError, RecursionError):
+            return self._send_payload(400, {'error': 'invalid_json'})
+        if not self.channel.qmt_is_alive():
+            return self._send_payload(503, {'error': 'qmt_unavailable'})
+        try:
+            if self.path == '/order':
+                result = self.ledger.submit(config, body)
+            elif set(body) == {'account_id', 'client_order_id'}:
+                result = self.ledger.cancel(config, body['account_id'], body['client_order_id'])
+            else:
+                result = 400, {'error': 'invalid_cancel'}
+        except sqlite3.Error:
+            result = 503, {'error': 'ledger_unavailable'}
+        self._send_payload(*result)
 
     def _handle_websocket(self, metadata):
         config, _ = self.config_store.snapshot()
@@ -294,7 +354,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return opcode, payload
 
 
-def config_broadcast_loop(channel, config_store, stop_event):
+def config_broadcast_loop(channel, config_store, stop_event, ledger):
     last_revision = -1
     pending = False
     was_alive = False
@@ -323,6 +383,10 @@ def config_broadcast_loop(channel, config_store, stop_event):
                 else:
                     last_revision = revision
                     pending = False
+                    try:
+                        ledger.recover(config)
+                    except sqlite3.Error:
+                        print('[qmt-gateway] reconciliation unavailable', flush=True)
                     print('[qmt-gateway] QMT config applied revision=%s' % revision, flush=True)
             except BridgeTimeout:
                 pending = True
@@ -350,6 +414,7 @@ def main(argv=None):
     config_store = ConfigStore(args.config)
     GatewayHandler.channel = channel
     GatewayHandler.config_store = config_store
+    GatewayHandler.ledger = OrderLedger(config_store.path + ".orders.sqlite3", channel)
     GatewayHandler.allowed_hosts = (
         '127.0.0.1:%s' % args.port, 'localhost:%s' % args.port,
         '127.0.0.1', 'localhost',
@@ -358,7 +423,7 @@ def main(argv=None):
     stop_event = threading.Event()
     config_thread = threading.Thread(
         target=config_broadcast_loop,
-        args=(channel, config_store, stop_event),
+        args=(channel, config_store, stop_event, GatewayHandler.ledger),
         name='qmt-config-broadcaster',
     )
     config_thread.daemon = True

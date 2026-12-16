@@ -11,6 +11,7 @@
 - `docs/` 下是 QMT 官方文档的提取与导航，供查 API 使用，不是本项目自己的部署文档。
 
 ## 目录说明
+- `order_ledger.py`、`order_protocol.py`：外部 SQLite 订单账本、公共校验与柜台对账
 - `loader.py`：复制到 QMT 策略脚本目录，由 QMT 调用；负责热加载 `server.py`
 - `server.py`：HTTP / WebSocket 服务主入口
 - `server_http_utils.py`：HTTP / WebSocket 握手与帧工具
@@ -136,19 +137,27 @@ curl.exe -s --max-time 10 -H "Authorization: Bearer <auth_token>" http://127.0.0
 - `GET /orders`：委托列表；支持 `symbol`、`strategy_name`、`remark`、`limit`
 - `GET /deals`：成交列表；支持 `symbol`、`strategy_name`、`remark`、`limit`
 - `GET /signals?symbol=000300.SH`：从成交记录推导买卖点、最低买入价、最高买入价
-- `GET /order?...`：提交股票下单请求；关键参数：
-  - `symbol`
-  - `side=BUY|SELL`
-  - `price`
-  - `volume`
-  - `price_type`
-  - `remark`
-  - `batch_id`
-  - `source`
 
-说明：
-- `/order` 已实现请求入口，不再属于“计划中未实现”功能。
-- 是否能成功下单仍取决于 QMT 环境、账户上下文和参数合法性。
+#### 写入与恢复
+
+默认只读。旧的 `GET /order` 返回 405。仅当外部配置明确允许交易、内置模型绑定了同一股票账户且本机请求通过认证时，才接受写操作。`GET /health` 的 `read_only` 反映模型侧开关。仅在券商允许的环境中使用。不要提交真实账号、令牌、模型绑定或账本。
+
+| 请求 | 参数与语义 |
+| --- | --- |
+| `POST /order` | JSON 必填 `account_id`、`client_order_id`、`trade_date`、`symbol`、`side`、`price`、`volume`。仅股票账户限价单，方向 BUY 或 SELL，证券代码含交易所后缀，价格最多三位小数，数量为正整数。 |
+| `POST /cancel` | JSON 只接受 `account_id` 与 `client_order_id`。仅撤本账本已关联的当日委托，不接受任意柜台委托号。 |
+| `GET /order-status?client_order_id=...` | 读取本账户账本并核对未终结订单。返回 `remark`、`system_id`、`state`、`filled`、`cancel_state`。 |
+
+客户端为每个交易意图生成唯一 ID（1 至 64 位英文字母、数字、下划线、点或短横线），同一账户跨日也不要复用。首次提交的 `trade_date` 必须为北京时间当天的 YYYYMMDD 字符串。未处理夜市委托和跨日撤单。重复相同订单只读账本，参数冲突返回 409。修改订单前先确认原单状态。
+
+网关在配置文件旁存储 `<配置文件名>.orders.sqlite3`。每次发送前先提交账本。一个账户只使用一个网关和一份持久账本，重启时保持路径不变。外部查询使用令牌，模型通过本地策略文件中的 `TRADING_ACCOUNT` 独立核对账户，外部开关为 `trading_enabled`。使用前核对本机目录及共享内存权限。
+
+- `submitted` 仅表示下单函数已返回。`requested` 仅表示发出了撤单信号。以查询到的柜台状态为准。
+- 当网关重启或模型重新连接时，未终结的订单会重新查询。查询结果不确定时，不自动补发。委托状态为 `unknown` 会阻止该账户的新单。查不到订单或回报冲突时，保留账本，核对券商记录，避免更换 ID 重发。
+- 每个订单只发起一次已登记的撤单尝试。撤单超时请查询原单。成交先到时按成交号去重，必须找到唯一匹配的委托且柜台允许撤单才会调用撤单接口。
+- 共享内存请求的有效期为 5 秒。交易函数抛错时保留不确定状态，不尝试其他参数签名。
+
+执行 `python -m unittest test_orders test_shared_memory_bridge test_order_gateway` 验证。Windows 进程测试只使用临时配置和模拟柜台，在模拟下单后强制结束测试网关并核对重启恢复。
 
 ### K 线、标的信息与期权
 - `GET /candles?symbol=000300.SH&period=1d&count=240`：K 线

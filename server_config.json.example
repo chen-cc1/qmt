@@ -1,5 +1,6 @@
 {
   "account_id": "your-account-id",
+  "trading_enabled": false,
   "account_type": "STOCK",
   "auth_token": "replace-with-a-strong-token-never-leave-empty",
   "quote_symbols": [
