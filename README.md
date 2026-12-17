@@ -1,7 +1,7 @@
 # QMT HTTP / WebSocket 服务
 
 ## 目的
-- 在 QMT 策略脚本环境内启动一个本地 HTTP / WebSocket 服务。
+- 在 Windows 上运行本机 HTTP / WebSocket 服务，通过共享内存连接 QMT 内置模型。
 - 对外暴露持仓、账户、委托、成交、行情、K 线、信号点和下单能力。
 - 让外部程序通过 `127.0.0.1:18080` 与 QMT 交互，而不必直接运行在 QMT 的 Python 解释器里。
 
@@ -13,7 +13,9 @@
 ## 目录说明
 - `order_ledger.py`、`order_protocol.py`：外部 SQLite 订单账本、公共校验与柜台对账
 - `loader.py`：复制到 QMT 策略脚本目录，由 QMT 调用；负责热加载 `server.py`
-- `server.py`：HTTP / WebSocket 服务主入口
+- `server.py` 在 QMT 内维护账户、行情、风控和请求分发
+- `order_execution.py` 在 QMT 内核对委托，调用模型提供的下单与撤单函数
+- `external_server.py` 在独立进程中处理 HTTP 和 WebSocket 请求
 - `server_http_utils.py`：HTTP / WebSocket 握手与帧工具
 - `server_market_utils.py`：行情、K 线、龙虎榜、信号点整理
 - `server_fundamental_utils.py`：复权因子、批量标的、换手率、股本、交易日历、板块成分
@@ -26,7 +28,7 @@
 ## 运行前提
 - Windows 环境
 - QMT 策略脚本模式
-- `loader.py` 和 `server.py` 语法需兼容 Python 3.6.8
+- QMT 内加载的模块需兼容 Python 3.6.8
 - QMT 已能正常调用 `init / after_init / handlebar / run_time / 回调函数`
 
 ## 依赖
@@ -36,7 +38,7 @@
 ## 部署方式
 
 1. QMT GUI新建策略，然后将 `loader.py` 的内容复制到策略中，保存。
-2. 将 `server.py`、`server_*_utils.py`、`server_config.json` 放到 `C:\server\`。
+2. 将 `server.py`、`server_*_utils.py`、`shared_memory_protocol.py`、`order_*.py`、`external_server.py` 和本地 `server_config.json` 放到 `C:\server\`。
 3. 启动 QMT 策略（可以设置为随GUI启动）。
 
 `loader.py` 会按以下顺序寻找 `server.py`：
@@ -48,6 +50,7 @@
 - 可通过环境变量 `QMT_WATCH_DIR` 指向 `server.py` 所在目录。
 - 目录中至少需要包含：
   - `server.py`
+  - `shared_memory_protocol.py`、`order_protocol.py`、`order_execution.py`
   - `server_http_utils.py`
   - `server_market_utils.py`
   - `server_fundamental_utils.py`
@@ -200,13 +203,23 @@ curl.exe -s --max-time 10 -H "Authorization: Bearer <auth_token>" http://127.0.0
 - 检查 `/quotes` 是否已有缓存
 - 检查账户持仓和 `quote_symbols` 是否为空
 
+## 审核上游更新
+
+每天北京时间 06:17，`chen-cc1/qmt` 的“同步 QMT 上游”工作流检查 `Xorcerer/qmt:main`。也可以在 Actions 中选 `main` 手动运行。每个上游提交最多创建一个草稿 PR。关闭后如需继续，请重新打开原 PR。
+
+1. 在同步任务里检查 Windows 回归结果。测试使用模拟柜台。冲突会使同步任务报错，此时在 PR 分支合入 `main`，解决冲突后重新检查 PR 的测试结果。
+2. 核对账户绑定、只读开关、幂等与撤单逻辑。审核通过后用 **Create a merge commit** 保留上游历史，避免下次重复同步。
+3. 在使用方的隔离工作区验证通过后，再提交 `qmt` 子模块指针。工作流不会更新使用方仓库或部署到交易机。
+
 ## 发布卫生
 - 不提交真实 `server_config.json`
 - 不提交日志、缓存和 `__pycache__/`
 - 对外发布时至少包含：
   - `loader.py`
   - `server.py`
+  - `shared_memory_protocol.py`、`order_protocol.py`、`order_execution.py`
   - `server_*_utils.py`
+  - `external_server.py`、`order_ledger.py`
   - `server_config.json.example`
   - `README.md`
   - `docs/`（可选，作为 QMT API 参考）

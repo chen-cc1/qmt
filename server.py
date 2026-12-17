@@ -1,11 +1,9 @@
 import json
-import math
 import sys
-import time
 import traceback
 from urllib.parse import parse_qs, urlparse
 
-from order_protocol import evidence, remark, today, valid_order
+from order_execution import execute_trade
 from server_fundamental_utils import (
     build_divid_factors_payload as fundamental_build_divid_factors_payload,
     build_instrument_bulk_payload as fundamental_build_instrument_bulk_payload,
@@ -1298,67 +1296,6 @@ def _check_order_guardrails(price, volume):
     return None
 
 
-def _trade(request):
-    order = request.get('order')
-    action = request.get('target')
-    expires = request.get('expires')
-    if (not valid_order(order) or action not in ('inspect', 'submit', 'cancel')
-            or type(expires) not in (int, float) or not math.isfinite(expires)):
-        return {'error': 'invalid_request'}
-    account = order['account_id']
-    state = RUNTIME.state
-    context = RUNTIME.context_ref
-    query = _get_trade_detail_data_function()
-    if (account != state.get('account_id') or account != state.get('configured_account_id')
-            or state.get('account_type') != 'STOCK' or context is None or not query):
-        return {'error': 'account_unavailable'}
-    if action == 'inspect':
-        return evidence(query, order)
-    denied = 'state' if action == 'submit' else 'cancel_state'
-
-    def reject(reason):
-        return {denied: 'rejected', 'error': reason}
-
-    if not _trading_allowed(account):
-        return reject('trading_disabled')
-    if order['trade_date'] != today() or not 0 < expires - time.time() <= 5:
-        return reject('expired')
-    facts = evidence(query, order)
-    if 'error' in facts:
-        if action == 'submit' and facts['error'] != 'query_unavailable':
-            return {'state': 'unknown', 'error': facts['error']}
-        return reject(facts['error'])
-    if action == 'cancel':
-        sysid = request.get('system_id')
-        if (not sysid or sysid != facts.get('system_id') or facts.get('deals_only')
-                or facts['state'] not in ('open', 'partial')):
-            return reject('not_cancellable')
-        check, cancel_func = globals().get('can_cancel_order'), globals().get('cancel')
-        if not callable(cancel_func) or not callable(check) or not check(sysid, account, 'STOCK'):
-            return reject('not_cancellable')
-        if time.time() >= expires or order['trade_date'] != today():
-            return reject('expired')
-        sent = cancel_func(sysid, account, 'STOCK', context)
-        if sent is False:
-            return reject('cancel_not_sent')
-        return {'cancel_state': 'requested' if sent is True else 'unknown'}
-
-    if facts['state'] != 'unconfirmed':
-        return {'state': 'unknown', 'error': 'existing_remark'}
-    submit = globals().get('passorder')
-    if not callable(submit):
-        return reject('passorder_unavailable')
-    guard = _check_order_guardrails(order['price'], order['volume'])
-    if guard:
-        return reject(guard['error'])
-    if time.time() >= expires or order['trade_date'] != today():
-        return reject('expired')
-    state['recent_order_times'].append(_now())
-    submit(23 if order['side'] == 'BUY' else 24, 1101, account, order['symbol'], 11,
-           order['price'], order['volume'], 'algo-monitor', 1, remark(order), context)
-    return {'state': 'submitted'}
-
-
 def _build_instrument_payload(symbol):
     normalized_symbol = _normalize_quote_symbol(symbol)
     if normalized_symbol is None:
@@ -1397,7 +1334,12 @@ def _build_http_response(request):
             return _build_json_response(200, {'status': 'ok'})
         if method == 'TRADE':
             try:
-                return 200, _trade(request)
+                return 200, execute_trade(
+                    request, RUNTIME, query=_get_trade_detail_data_function(),
+                    trading_allowed=_trading_allowed, check_limits=_check_order_guardrails,
+                    submit=globals().get('passorder'), can_cancel=globals().get('can_cancel_order'),
+                    cancel=globals().get('cancel'),
+                )
             except Exception:
                 return 200, {'error': 'native_result_unknown'}
         if method != 'GET':
