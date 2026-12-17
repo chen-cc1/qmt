@@ -37,17 +37,20 @@ class ProcessRecovery(unittest.TestCase):
     def start_gateway(self):
         gateway = subprocess.Popen([sys.executable, str(Path(__file__).with_name('external_server.py')),
             '--port', str(self.port), '--config', str(self.config), '--shm-name', self.name],
-            stdout=subprocess.DEVNULL)
+            stdout=subprocess.PIPE)
         self.addCleanup(self.stop_gateway, gateway)
-        for _ in range(100):
-            self.assertIsNone(gateway.poll())
-            try:
-                if self.http('GET', '/health', auth=False)[0] == 401:
-                    return gateway
-            except OSError:
-                pass
-            time.sleep(.05)
-        self.fail('gateway unavailable')
+        listening = threading.Event()
+
+        def read_logs():
+            with gateway.stdout:
+                for line in gateway.stdout:
+                    if line.startswith(b'[qmt-gateway] listening on '):
+                        listening.set()
+
+        threading.Thread(target=read_logs, daemon=True).start()
+        self.assertTrue(listening.wait(10), 'gateway unavailable')
+        self.assertEqual(self.http('GET', '/health', auth=False)[0], 401)
+        return gateway
 
     def stop_gateway(self, process):
         if process.poll() is None:
