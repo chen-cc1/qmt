@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -168,12 +169,30 @@ class Orders(unittest.TestCase):
         self.calls.cancel.assert_not_called()
 
     def test_expired_request_and_readonly_model(self):
-        import time
         request = dict(method='TRADE', target='submit', order=self.order, expires=time.time()-1)
         self.assertEqual(self.request(request, 1)[1]['error'], 'expired')
         request['expires'] = time.time() + 3
         with patch.object(server, 'TRADING_ACCOUNT', ''):
             self.assertEqual(self.request(request, 1)[1]['error'], 'trading_disabled')
+        self.calls.passorder.assert_not_called()
+
+    def test_missing_native_functions_never_send(self):
+        with patch.object(server, 'passorder', None):
+            self.assertEqual(self.place()[1]['reason'], 'passorder_unavailable')
+        self.calls.passorder.assert_not_called()
+        self.place(client_order_id='other')
+        self.report()
+        request = dict(method='TRADE', target='cancel', order=dict(self.order, client_order_id='other'),
+                       expires=time.time() + 3, system_id='S1')
+        with patch.object(server, 'can_cancel_order', None):
+            self.assertEqual(self.request(request, 1), (200, {'cancel_state': 'rejected', 'error': 'not_cancellable'}))
+        self.calls.cancel.assert_not_called()
+
+    def test_native_request_rejects_invalid_expiry(self):
+        for expires in (None, float('nan'), float('inf'), '10', True):
+            with self.subTest(expires=expires):
+                request = dict(method='TRADE', target='submit', order=self.order, expires=expires)
+                self.assertEqual(self.request(request, 1), (200, {'error': 'invalid_request'}))
         self.calls.passorder.assert_not_called()
 
     def test_bound_system_id_must_not_change(self):
