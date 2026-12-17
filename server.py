@@ -948,7 +948,8 @@ def _ensure_quote_subscriptions(context):
                 stock_code,
                 RUNTIME.state['quote_period'],
                 RUNTIME.state['quote_dividend_type'],
-                _create_quote_callback(stock_code),
+                result_type='dict',
+                callback=_create_quote_callback(stock_code),
             )
             if not sub_id or sub_id == -1:
                 raise ValueError('quote subscription rejected')
