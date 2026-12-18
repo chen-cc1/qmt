@@ -1,9 +1,10 @@
+import importlib.util
 import json
+import os
 import sys
 import traceback
 from urllib.parse import parse_qs, urlparse
 
-from order_execution import execute_trade
 from server_fundamental_utils import (
     build_divid_factors_payload as fundamental_build_divid_factors_payload,
     build_instrument_bulk_payload as fundamental_build_instrument_bulk_payload,
@@ -33,6 +34,17 @@ from server_runtime_utils import (
 from shared_memory_protocol import DEFAULT_NAME, SharedMemoryChannel
 
 
+# QMT models share sys.modules even when server.py is loaded under a fresh name.
+def _load_order_module(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + '.py')
+    spec = importlib.util.spec_from_file_location(__name__ + '.' + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+order_protocol = _load_order_module('order_protocol')
+execute_trade = _load_order_module('order_execution').execute_trade
 RUNTIME_MODULE_NAME = __name__ + '_runtime'
 HTTP_SERVER_VERSION = 9
 SHARED_MEMORY_NAME = DEFAULT_NAME
@@ -1335,7 +1347,7 @@ def _build_http_response(request):
         if method == 'TRADE':
             try:
                 return 200, execute_trade(
-                    request, RUNTIME, query=_get_trade_detail_data_function(),
+                    request, RUNTIME, protocol=order_protocol, query=_get_trade_detail_data_function(),
                     trading_allowed=_trading_allowed, check_limits=_check_order_guardrails,
                     submit=globals().get('passorder'), can_cancel=globals().get('can_cancel_order'),
                     cancel=globals().get('cancel'),

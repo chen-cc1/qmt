@@ -1,3 +1,5 @@
+import runpy
+import sys
 import tempfile
 import time
 import unittest
@@ -194,6 +196,31 @@ class Orders(unittest.TestCase):
                 request = dict(method='TRADE', target='submit', order=self.order, expires=expires)
                 self.assertEqual(self.request(request, 1), (200, {'error': 'invalid_request'}))
         self.calls.passorder.assert_not_called()
+
+    def test_embedded_server_ignores_cached_order_modules(self):
+        import order_protocol
+        legacy = SimpleNamespace(**vars(order_protocol))
+        legacy.valid_order = lambda order: 'reference' not in order and order_protocol.valid_order(order)
+        for cached_executor in (False, True):
+            with self.subTest(cached_executor=cached_executor), patch.dict(sys.modules, order_protocol=legacy):
+                sys.modules.pop('order_execution', None)
+                if cached_executor:
+                    sys.modules['order_execution'] = SimpleNamespace(
+                        execute_trade=lambda *a, **kw: {'error': 'invalid_request'})
+                model = runpy.run_path(server.__file__, run_name='embedded_test',
+                                       init_globals=dict(TRADING_ACCOUNT=self.account,
+                                                         get_trade_detail_data=self.query,
+                                                         passorder=self.calls.passorder))
+                model['RUNTIME'].state.update(self.config, configured_account_id=self.account)
+                model['RUNTIME'].context_ref = object()
+                self.calls.passorder.reset_mock()
+                for ref, expected in [('bad/ref', {'error': 'invalid_request'}),
+                                      ('manual_1218', {'state': 'submitted'})]:
+                    request = dict(method='TRADE', target='submit', expires=time.time()+4,
+                                   order=dict(self.order, reference=ref))
+                    self.assertEqual(model['_build_http_response'](request), (200, expected))
+                self.calls.passorder.assert_called_once()
+                self.assertIs(sys.modules['order_protocol'], legacy)
 
     def test_bound_system_id_must_not_change(self):
         self.place()
