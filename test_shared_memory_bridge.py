@@ -3,12 +3,69 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import server
+from external_server import config_broadcast_loop
 from shared_memory_protocol import (
     BridgeTimeout, SharedMemoryChannel, SLOT_HEADER, STATE_DONE, STATE_PROCESSING,
 )
+
+
+class ConfigBroadcastTest(unittest.TestCase):
+    def test_reload_with_uninterrupted_heartbeat(self):
+        config = dict(account_id='123', account_type='STOCK', trading_enabled=True)
+        store, channel, ledger, stop = Mock(), Mock(), Mock(), Mock()
+        store.snapshot.return_value = (config, 1)
+        channel.qmt_is_alive.return_value = True
+        channel.request.side_effect = lambda request, timeout: server._build_http_response(request)
+        stop.is_set.side_effect = [False] * 5 + [True]
+        state = server._create_runtime().state
+        state.update(init_count=1, last_init_at=100.)
+        results = []
+
+        def advance(_):
+            results.append(server._trading_allowed('123'))
+            if len(results) == 1:
+                # NEXUS.stop disables trading. The next init takes only two seconds.
+                state.update(trading_enabled=False, init_count=2, last_init_at=102.)
+            if len(results) == 3:
+                # A new interpreter may reuse the previous counter.
+                state.update(trading_enabled=False, last_init_at=103.)
+
+        stop.wait.side_effect = advance
+        with patch.object(server.RUNTIME, 'state', state), patch.object(server, 'TRADING_ACCOUNT', '123', create=True):
+            config_broadcast_loop(channel, store, stop, ledger)
+        self.assertEqual(results, [True] * 5)
+        self.assertEqual(ledger.recover.call_count, 3)
+
+    def test_retry_invalid_health_and_rejected_config_without_enabling_trading(self):
+        store, channel, ledger, stop = Mock(), Mock(), Mock(), Mock()
+        store.snapshot.return_value = ({'trading_enabled': False}, 1)
+        channel.qmt_is_alive.side_effect = [True] * 7 + [False, True]
+        stop.is_set.side_effect = [False] * 9 + [True]
+        health = dict(status='ok', init_count=1, last_init_at=100.)
+        channel.request.side_effect = [
+            BridgeTimeout('busy'),
+            (200, dict(health, init_count=True)),
+            (200, dict(health, last_init_at=float('nan'))),
+            (200, dict(health, error='unavailable')),
+            (200, health), (200, {'status': 'ok', 'error': 'rejected'}),
+            (200, health), (200, {'status': 'ok'}),
+            (200, health),
+            (200, health), (200, {'status': 'ok'}),
+        ]
+        config_broadcast_loop(channel, store, stop, ledger)
+        requests = [call.args[0] for call in channel.request.call_args_list]
+        self.assertEqual([r['method'] for r in requests],
+                         ['GET'] * 5 + ['CONFIG', 'GET', 'CONFIG', 'GET', 'GET', 'CONFIG'])
+        for req in requests:
+            if req['method'] == 'CONFIG':
+                self.assertIs(req['config']['trading_enabled'], False)
+        self.assertEqual(ledger.recover.call_count, 2)
+        self.assertEqual(store.reload.call_count, 9)
 
 
 class SharedMemoryChannelTest(unittest.TestCase):

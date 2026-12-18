@@ -7,6 +7,7 @@ import argparse
 import ctypes
 from ctypes import wintypes
 import json
+import math
 import os
 import select
 import socket
@@ -366,47 +367,56 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return opcode, payload
 
 
+def _response_ok(status, payload):
+    return (status == 200 and isinstance(payload, dict)
+            and payload.get('status') == 'ok' and not payload.get('error'))
+
+
+def _model_init(channel):
+    # A stop/init cycle can finish before the five-second heartbeat expires.
+    status, health = channel.request({'method': 'GET', 'target': '/health'}, timeout=2.0)
+    if not _response_ok(status, health) or 'last_init_at' not in health:
+        raise BridgeError('QMT health unavailable')
+    count, started = health.get('init_count'), health.get('last_init_at')
+    if type(count) is not int or count < 0:
+        raise BridgeError('invalid QMT init count')
+    if count == 0 and started is None:
+        return count, started
+    if type(started) not in (int, float) or not 0 < started < math.inf:
+        raise BridgeError('invalid QMT init time')
+    return count, started
+
+
 def config_broadcast_loop(channel, config_store, stop_event, ledger):
-    last_revision = -1
-    pending = False
-    was_alive = False
+    applied = None
     while not stop_event.is_set():
         config_store.reload()
-        config, revision = config_store.snapshot()
-        alive = channel.qmt_is_alive()
-        if alive and not was_alive:
-            # A QMT process that starts after the gateway needs a fresh config,
-            # even if an earlier attempt timed out or was rejected during reload.
-            pending = True
-        if pending and not alive:
-            was_alive = False
-            stop_event.wait(0.5)
-            continue
-        if revision != last_revision or pending:
+        try:
+            if not channel.qmt_is_alive():
+                applied = None
+                continue
+            model = _model_init(channel)
+            config, revision = config_store.snapshot()
+            if (revision, model) == applied:
+                continue
+            status, payload = channel.request({
+                'method': 'CONFIG',
+                'target': '/__bridge/config',
+                'config': config,
+            }, timeout=3.0)
+            if not _response_ok(status, payload):
+                print('[qmt-gateway] QMT rejected config; retrying', flush=True)
+                continue
+            applied = revision, model
             try:
-                status, payload = channel.request({
-                    'method': 'CONFIG',
-                    'target': '/__bridge/config',
-                    'config': config,
-                }, timeout=3.0)
-                if status != 200 or payload.get('error'):
-                    pending = True
-                    print('[qmt-gateway] QMT rejected config; retrying', flush=True)
-                else:
-                    last_revision = revision
-                    pending = False
-                    try:
-                        ledger.recover(config)
-                    except sqlite3.Error:
-                        print('[qmt-gateway] reconciliation unavailable', flush=True)
-                    print('[qmt-gateway] QMT config applied revision=%s' % revision, flush=True)
-            except BridgeTimeout:
-                pending = True
-            except BridgeError:
-                pending = True
-                stop_event.wait(0.5)
-        was_alive = alive
-        stop_event.wait(0.5)
+                ledger.recover(config)
+            except sqlite3.Error:
+                print('[qmt-gateway] reconciliation unavailable', flush=True)
+            print('[qmt-gateway] QMT config applied revision=%s' % revision, flush=True)
+        except BridgeError:
+            pass
+        finally:
+            stop_event.wait(0.5)
 
 
 def main(argv=None):
